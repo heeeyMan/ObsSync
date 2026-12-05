@@ -1,4 +1,4 @@
-// Two isomorphic-git fixes. Idempotent. Applied to both builds esbuild
+// Three isomorphic-git fixes. Idempotent. Applied to both builds esbuild
 // (index.js) and Node (index.cjs) resolve.
 //
 // 1. Push walk. It stops only when a parent commit IS the remote tip. After
@@ -13,6 +13,11 @@
 //    that tip is a local commit (or a merge whose first parent the remote has
 //    never seen), the server ignores the have and uploads the whole history.
 //    Advertise remote-tracking tips and a short walk of every parent.
+//
+// 3. Pack checksum. Concurrent reads from one cached pack all reach the
+//    asynchronous payload SHA-1 before _checksumVerified is set. Share the
+//    in-flight verification, including rejection, rather than hashing a large
+//    pack once per reader in the Obsidian WebView.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +31,7 @@ const files = [
 
 const finishMarker = "obsidian-git-vault-sync: finish ancestors";
 const fetchMarker = "obsidian-git-vault-sync: fetch haves";
+const checksumMarker = "obsidian-git-vault-sync: shared pack checksum";
 
 const anchor = `    } catch (err) {}
   }
@@ -144,8 +150,42 @@ function apply(rel, marker, from, to) {
 	console.log(`patched ${rel} (${marker})`);
 }
 
+function applyPackChecksum(rel) {
+	const text = fs.readFileSync(path.join(root, rel), "utf8");
+	if (text.includes(checksumMarker)) {
+		console.log(`already patched ${rel} (${checksumMarker})`);
+		return;
+	}
+	const startAnchor = "      if (!p._checksumVerified) {";
+	const endAnchor = "        p._checksumVerified = true;\n      }";
+	const start = text.indexOf(startAnchor);
+	const end = text.indexOf(endAnchor, start);
+	if (start < 0 || end < 0 || text.split(startAnchor).length !== 2 || text.split(endAnchor).length !== 2) {
+		console.error(`patch anchor missing or not unique in ${rel} (${checksumMarker})`);
+		failed = true;
+		return;
+	}
+	const from = text.slice(start, end + endAnchor.length);
+	const lines = from.split("\n");
+	const to = [
+		lines[0],
+		`        // ${checksumMarker}`,
+		"        // Keep the same trailer and payload checks. Share their result with",
+		"        // concurrent readers; a failed check must reject every reader.",
+		"        if (!p._checksumVerificationPromise) {",
+		"          p._checksumVerificationPromise = (async () => {",
+		...lines.slice(1, -1).map(line => line ? `    ${line}` : line),
+		"          })();",
+		"        }",
+		"        await p._checksumVerificationPromise;",
+		lines[lines.length - 1],
+	].join("\n");
+	apply(rel, checksumMarker, from, to);
+}
+
 for (const rel of files) {
 	apply(rel, finishMarker, anchor, insert);
 	apply(rel, fetchMarker, fetchAnchor, fetchInsert);
+	applyPackChecksum(rel);
 }
 if (failed) process.exit(1);
